@@ -1,0 +1,125 @@
+# Transformers 缓存（Caching）
+
+中文译文 · Transformers v5.4.0
+
+[Hugging Face 官方原文](https://huggingface.co/docs/transformers/v5.4.0/cache_explanation)
+
+想象你在跟人聊天，每次你一回复，对方都得从头想一遍自己之前说过什么。这既慢又低效。
+
+Transformer 模型的自回归生成也是如此。它每次只预测一个 token，而每次预测都依赖之前的全部上下文，因此生成可能很慢。
+
+要预测第 1,000 个 token，模型需要前 999 个 token 的信息。在计算中，这些信息会通过各 token 表示之间的矩阵乘法来处理。
+
+要预测第 1,001 个 token，除了第 1,000 个 token 的信息，模型还需要前 999 个 token 的那部分信息。如果每生成一个 token 都从头算一遍，就会重复执行大量矩阵乘法。
+
+**键值缓存（KV cache）**通过保存已处理 token 在注意力层中得到的键和值，避免这部分重复计算。处理后续 token 时，模型可以从缓存中取出这些 K/V 并直接复用。
+
+> KV 缓存应只用于推理。在训练期间启用它可能导致意外错误。
+
+要理解缓存如何工作，可以先看看注意力矩阵的结构。
+
+## 注意力矩阵
+
+下式是缩放点积注意力的计算形式。其中，`b` 是批大小，`h` 是注意力头数，`T` 是当前序列长度，`d_head` 是每个注意力头的维度。
+
+$$
+\operatorname{Attention}(Q,K,V)
+= \operatorname{softmax}\left(\frac{QK^\top}{\sqrt{d_{\text{head}}}}\times\text{mask}\right)V
+$$
+
+查询（`Q`）、键（`K`）和值（`V`）矩阵由输入嵌入投影得到。在这里用形状 `(b, h, T, d_head)` 表示。
+
+在因果注意力中，掩码阻止模型关注未来的 token。一个 token 处理完成后，其表示不会因后续 token 的出现而改变，因此可以缓存过去的键 $K_{\text{past}}$ 和值 $V_{\text{past}}$，并在计算最后一个 token 的表示时复用它们。
+
+$$
+\operatorname{Attention}\left(
+q_t,
+[\underbrace{k_1,k_2,\ldots,k_{t-1}}_{\text{已缓存}},k_t],
+[\underbrace{v_1,v_2,\ldots,v_{t-1}}_{\text{已缓存}},v_t]
+\right)
+$$
+
+在逐 token 推理时，只需要最后一个 token 的查询 $q_t$，就能算出用于预测位置 $t+1$ 的表示 $x_t$。每一步都将新 token 的键和值存入缓存，追加到历史 K/V 之后。
+
+$$
+K_{\text{cache}}\leftarrow\operatorname{concat}(K_{\text{past}},k_t),
+\qquad
+V_{\text{cache}}\leftarrow\operatorname{concat}(V_{\text{past}},v_t)
+$$
+
+模型的每一层独立计算注意力，因此 KV 缓存也按层维护。
+
+| 不使用缓存 | 使用缓存 |
+|---|---|
+| 每一步重新计算历史 token 的全部 K 和 V。 | 每一步只计算当前 token 的 K 和 V。 |
+| 每一步的注意力计算量随序列长度呈平方增长。 | 每一步的注意力计算量随序列长度线性增长。缓存占用也线性增长。 |
+
+## Cache 类
+
+基本的 KV 缓存接口接收当前 token 的键张量和值张量，并返回更新后的 K 和 V。这个过程由模型的 `forward` 方法管理。
+
+```python
+new_K, new_V = cache.update(k_t, v_t, layer_idx)
+attn_output = attn_layer_idx_fn(q_t, new_K, new_V)
+```
+
+使用 Transformers 的 `Cache` 类时，自注意力模块会按以下方式整合历史与当前的信息。
+
+1. 注意力模块把当前的 K/V 与缓存里的历史 K/V 拼接起来，为新 token 计算对整个可用上下文的注意力权重。权重的最后两个维度是 `(new_tokens_length, past_kv_length + new_tokens_length)`。
+2. 反复调用 `forward` 时，注意力掩码的长度必须与历史 K/V 和当前 K/V 拼接后的总长度一致。掩码的形状应为 `(batch_size, past_kv_length + new_tokens_length)`，其中包含历史位置和当前位置的掩码值。`generate()` 通常会在内部处理这一步。手写生成循环时，需要自行维护掩码。
+
+## 缓存的存储实现
+
+缓存组织为一个层列表，每一层分别保存键缓存和值缓存。K 和 V 都是形状为 `[batch_size, num_heads, seq_len, head_dim]` 的张量。
+
+缓存层可以采用 `DynamicLayer`、`StaticLayer` 或 `StaticSlidingWindowLayer` 等类型。它们主要在序列长度的处理方式和缓存的更新方式上有所不同。
+
+`DynamicLayer` 是最简单的类型。每处理一个新 token，张量的序列长度维度 `seq_len` 就会增长。
+
+```python
+cache.layers[idx].keys = torch.cat([cache.layers[idx].keys, key_states], dim=-2)
+cache.layers[idx].values = torch.cat([cache.layers[idx].values, value_states], dim=-2)
+```
+
+`StaticLayer` 和 `StaticSlidingWindowLayer` 的序列长度在创建缓存时固定，因此可以与 `torch.compile` 配合使用。对 `StaticSlidingWindowLayer` 而言，加入新 token 时，滑动窗口之外的旧 token 会被移出缓存。
+
+下面的例子用 `DynamicCache` 实现一个生成循环。注意力掩码通过拼接历史位置和当前位置的掩码值得到。
+
+```python
+import torch
+from transformers import AutoTokenizer, AutoModelForCausalLM, DynamicCache
+from accelerate import Accelerator
+
+device = Accelerator().device
+
+model_id = "meta-llama/Llama-2-7b-chat-hf"
+model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.bfloat16, device_map=device)
+tokenizer = AutoTokenizer.from_pretrained(model_id)
+
+past_key_values = DynamicCache(config=model.config)
+messages = [{"role": "user", "content": "Hello, what's your name."}]
+inputs = tokenizer.apply_chat_template(messages, add_generation_prompt=True, return_tensors="pt", return_dict=True).to(model.device)
+
+generated_ids = inputs.input_ids
+max_new_tokens = 10
+
+for _ in range(max_new_tokens):
+    outputs = model(**inputs, past_key_values=past_key_values, use_cache=True)
+    # 贪心选择分数最高的下一个 token。
+    next_token_ids = outputs.logits[:, -1:].argmax(-1)
+    generated_ids = torch.cat([generated_ids, next_token_ids], dim=-1)
+    # 为下一步准备输入，只传入尚未处理的 token。
+    # 本例每步只有一个新 token，因此在注意力掩码末尾增加一个位置。
+    attention_mask = inputs["attention_mask"]
+    attention_mask = torch.cat([attention_mask, attention_mask.new_ones((attention_mask.shape[0], 1))], dim=-1)
+    inputs = {"input_ids": next_token_ids, "attention_mask": attention_mask}
+
+print(tokenizer.batch_decode(generated_ids, skip_special_tokens=True)[0])
+```
+
+原文示例输出
+
+```text
+[INST] Hello, what's your name. [/INST]  Hello! My name is LLaMA,
+```
+

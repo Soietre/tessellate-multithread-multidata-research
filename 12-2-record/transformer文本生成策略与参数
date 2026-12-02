@@ -1,0 +1,94 @@
+# Transformers 文本生成策略与参数
+
+中文导读 · 对应 Hugging Face Transformers 的 `main` 文档 · 2026 年 12 月 2 日
+
+范围涵盖生成策略、停止条件、KV cache 和生成输出。参数名保留英文，方便对照代码。`main` 是开发分支，实际可用参数应以本机安装的版本为准。
+
+[官方原文 · Generation](https://huggingface.co/docs/transformers/main/main_classes/text_generation) · [GenerationConfig 参数](https://huggingface.co/docs/transformers/main/main_classes/text_generation#transformers.GenerationConfig) · [generate() API](https://huggingface.co/docs/transformers/main/main_classes/text_generation#transformers.GenerationMixin.generate)
+
+## 1. 从 generate() 读起
+
+Transformers 的 `generate()` 接收 token 化后的输入，按生成配置逐步选出后续 token。`GenerationConfig` 保存生成设置。可以在调用 `generate()` 时覆盖当前请求所用的设置。
+
+下面两组调用假设 `model`、`tokenizer` 和 `inputs` 已准备好，且使用 decoder-only 模型。每组分别演示不同的分支含义。
+
+```python
+# 并行采样：请求八份输出，每条序列每步选一个 token。
+sampled = model.generate(
+    **inputs,
+    do_sample=True,
+    num_beams=1,
+    num_return_sequences=8,
+    top_k=8,
+    max_new_tokens=128,
+    use_cache=True,
+)
+
+# Beam search：每一步保留最多八条活跃路径，最终取两条。
+ranked = model.generate(
+    **inputs,
+    do_sample=False,
+    num_beams=8,
+    num_return_sequences=2,
+    early_stopping=True,
+    max_new_tokens=128,
+    use_cache=True,
+)
+```
+
+## 2. 怎么选 token，怎么控制分支
+
+| 参数 | 中文含义 |
+|---|---|
+| `do_sample` | 是否随机采样。`False` 且 `num_beams=1` 时使用贪心解码。 |
+| `top_k` | 采样前最多保留多少个高分 token 候选。设为 8 时，一条序列每个生成步仍从候选中选一个 token。 |
+| `top_p` | 从高概率到低概率累加，保留累计概率达到阈值所需的最小候选集合。 |
+| `temperature` | 调整采样分布的集中程度。温度更低时，概率更集中在高分候选上。 |
+| `num_beams` | Beam search 的搜索宽度。每步重新排序并剪枝。 |
+| `num_return_sequences` | 每条输入最终返回的序列数。并行采样时，可用它请求多份输出。 |
+
+**用 8 路来区分**。`top_k=8` 只是筛选候选。并行采样 8 份会带来最多 8 条活跃序列。宽度 8 的 beam search 每一轮选出最多 8 条继续。只有在每条路径都保留全部 8 个子路径的穷举中，第 `d` 个生成步才会有 `8^d` 个分支。
+
+## 3. 什么时候停止
+
+| 参数 | 中文含义 |
+|---|---|
+| `max_new_tokens` | 限制新增 token 的数量。prompt 的长度不计入这个配额。 |
+| `min_new_tokens` | 控制最少生成多少个新 token。 |
+| `eos_token_id` | 表示序列结束的 token ID，可以配置一个或多个。 |
+| `stop_strings` | 输出匹配指定字符串时结束生成。 |
+| `max_time` | 生成时间预算。超时后，正在运行的这一轮仍可能完成。 |
+| `early_stopping` | Beam 搜索的整体停止规则。`True` 在收集到 `num_beams` 个完整候选后停止。`False` 使用启发式判断。`"never"` 使用标准 beam search 的判定，直到确认后续无法得到更优候选。 |
+
+**区分单条序列与整次请求。** 单条序列遇到 EOS 或停止字符串后可以先结束。Beam search 中，分支也可能因为排名被剪掉。生成停止表示不用再为该路径追加 K/V。何时回收底层内存，取决于缓存实现以及是否还有其他路径持有同一段前缀。
+
+## 4. KV cache 参数
+
+| 参数或模式 | 中文含义 |
+|---|---|
+| `use_cache` | 在模型支持的情况下，复用历史 token 的注意力 K/V。 |
+| `dynamic` | 动态缓存，处理更多 token 时按需要扩展。 |
+| `static` | 静态缓存，预留固定长度。 |
+| `offloaded` / `offloaded_static` | 使用缓存卸载，将部分 KV 放到 CPU 内存。SSD 快照属于另外的存储机制。 |
+| `quantized` | 用量化来降低 K/V 的内存占用。 |
+| `cache_config` | 把缓存类专有设置传给对应实现。 |
+| `max_cache_len` | 对支持此参数的静态缓存，指定预分配长度。 |
+
+[Transformers 官方 KV cache 策略](https://huggingface.co/docs/transformers/main/kv_cache) · [KV cache 工作原理中文译文](transformers-kv-cache-v5.4.0-zh.md)
+
+## 5. 怎么观察输出与候选分数
+
+- `return_dict_in_generate=True` 让 `generate()` 返回结构化的结果，可从 `sequences` 读取序列。
+- `output_scores=True` 保留逐步生成分数，适合分析某个 token 为什么入选。长输出和大词表会使这部分诊断数据变大。
+- `compute_transition_scores()` 可以从生成结果里提取实际入选 token 的分数。Beam search 时可传入 `beam_indices`，按每条输出的分支轨迹取分数。
+
+[官方 API · compute_transition_scores()](https://huggingface.co/docs/transformers/main/main_classes/text_generation#transformers.GenerationMixin.compute_transition_scores)
+
+## 6. 用这些参数做 KV 容量对照
+
+固定模型、prompt、KV 格式和 `max_new_tokens`，分别测单路采样、8 路采样、宽度为 8 的 beam search。记录实际生成长度、最大活跃路径数、KV 或进程内存峰值。再加一组只改 `top_k` 的单路采样，观察实际输出长度变化。`top_k` 改变每步可选的候选集合，活跃路径仍是一条。
+
+如果要分析共享块和空闲块何时回收，可以接着看 vLLM 的块表与引用计数设计。上面的 Transformers 示例没有假定多个候选共享物理 KV 块。
+
+[vLLM 自动前缀缓存设计](https://docs.vllm.ai/en/stable/design/prefix_caching/) · [本地 vLLM 块式 KV cache 笔记](../cache-infrastructure/README-vLLM-kv-cache.md)
+
