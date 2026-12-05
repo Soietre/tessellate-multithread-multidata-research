@@ -1,0 +1,53 @@
+AMD 提交路径里 IB = Indirect Buffer（间接命令缓冲），MQD = Memory Queue Descriptor（内存中的队列描述符），HQD = Hardware Queue Descriptor（硬件队列描述符）。你想到的 Index Buffer 也常被简称为 IB，它在 indexed draw 里是另一块存放索引数据的 buffer。两个 IB 在同一次 draw 里完全可以同时出现。 AMD Ring Buffer 文档 · AMD MQD/HQD 文档 · Vulkan Index Buffer 绑定
+
+https://docs.kernel.org/next/gpu/amdgpu/ring-buffer.html
+![alt text](./image.png)
+
+
+https://docs.kernel.org/7.1/gpu/amdgpu/driver-core.html
+
+1. 一次 indexed draw，GPU 先取什么，再取什么？
+AMD 硬件 ring
+  └─ INDIRECT_BUFFER { 命令流地址, 命令流长度 }
+        ↓ Command Processor 取命令
+     Indirect Buffer（命令流）
+        ├─ 设置渲染状态、引用资源描述符
+        └─ 发出 indexed draw
+              ├─ 读取 Index Buffer：例如 [0, 2, 1, ...]
+              ├─ 按索引和顶点布局读取 Vertex Buffer
+              └─ shader 执行采样时读取 Texture
+
+你说的 地址、size、attribute 正是这里要区分的字段：
+- ring 写入的 IB 地址和长度描述的是一段命令流。
+- 顶点输入有自己的 buffer、offset、size、stride。attribute 的 format、offset、binding 决定怎样从 vertex buffer 取出 position、UV 等数据。
+- Index Buffer 有自己的 地址范围和 index type。纹理通过 image view、sampler 等资源描述被 shader 使用。
+
+GPU 可访问地址和片上 SRAM 是两个层面的信息。 CCB 引用的 buffer 可以由显存或 GPU 可访问的系统内存支持。读取的数据可能进入片上 cache，具体走哪条路径由访问单元和设备决定。若 G002 的某条命令确实引用固定 SRAM 窗口，就需要在 C-model 里按该命令的地址语义建模。 AMDGPU 内存与 IB · Vulkan 顶点 buffer 绑定 · Vulkan 顶点 attribute 描述
+
+2. 你说的“硬化槽位会满”，满的是哪一层？
+HQD 对应的是一整条队列的硬件上下文。 想象某个引擎有两个可用 HQD 槽位，软件创建了 A、B、C 三条队列。A、B 可以先映射到槽位里。C 即使还有很多待执行命令，也可以在未映射状态下等待。对于支持动态用户队列的 AMD 平台，调度固件可以根据优先级、时间片等策略，将当前队列取消映射并保存状态，再把另一条队列的 MQD 装入可用的 HQD。优先级影响哪条队列获得运行机会，单靠优先级也推不出它会被映射到哪个编号的槽位。 传统 kernel queue 还有静态映射的路径。 AMDGPU 用户队列 · AMD MES 调度与超额订阅
+
+所以看到「满」时，要先问是哪一种：
+哪个资源满了	会卡住什么
+Ring 空间满	生产者要等消费端释放空间，才能继续写包。
+HQD 槽位满	新队列需要等映射机会。它自己的 ring 里仍可有待执行命令。
+执行资源满	队列可能已映射、命令也已取到，但 wave 还要等寄存器、LDS 或执行槽位等资源才能驻留。
+
+
+AMD 这篇文章的核心是把「硬件最多能驻留多少 wave」「实际进来了多少 wave」「这些 wave 有多少时间在发射指令」分开看。 这三个数字合起来，才能判断是寄存器限制、活太少，还是流水线在等。 AMD GPUOpen：Occupancy explained
+你怀疑的原因	看什么	怎么判断
+中间结果太多，寄存器压力大	Pipeline State 的 VGPR 分配量、LDS、理论 occupancy、spill	如果理论上限低，实测又贴着上限，说明驻留确实被资源限制。若有 spill，还会增加临时值的访存。
+Shader 合适，但输入太少	总 wave 数，以及实际 occupancy 的时间曲线	理论上限高、实际驻留低，而且总 wave 数本身就少。保持 shader 不变，把 dispatch 的工作量放大，看 occupancy 是否跟着上升。
+总工作够，但上游供不上	Wavefront Occupancy 对齐 draw、dispatch 和 barrier 时间线	有足够多的 wave，实测仍上不去。看是否频繁等前一批结束、前端供给慢，或在尾部只剩少数 wave。
+Shader 指令多，或执行经常等数据	Instruction Timing、指令命中次数、VALU 活跃情况和缓存指标	如果大量 ALU 指令持续发射，耗时可能来自每个元素做的工作多。如果 wave 驻留不少、指令发射却稀疏，就顺着长延迟去看 load、依赖链、指令缓存或导出等待。
+
+
+寄存器用满”和“shader 太长”怎么区分？
+寄存器压力取决于某个位置有多少值必须同时保留。 一个 200 条指令的 shader，如果每步算完就能复用临时寄存器，VGPR 压力可能较低。一个 60 条指令的 shader，如果提前做了多次采样，并把采样值、坐标和中间结果一直留到最后一起算，VGPR 压力反而可能更高。循环展开也可能同时增加指令体积和活跃值数量。 AMD GPUOpen：寄存器压力与 spilling https://gpuopen.com/learn/occupancy-explained/
+
+ 寄存器分配还有档位。假设某个 shader 减了几个 VGPR，仍落在同一分配档，理论驻留 wave 数就可能维持原样。跨过档位才可能多驻留 wave。即使多驻留了，也要看 GPU 时间有没有下降。如果原来 VALU 已经持续有活干，更多 wave 带来的收益可能很小。
+    
+AMD 文中正好有一个“数据太少”的量化例子
+RX 7900 XTX 有 192 个 SIMD。文章里的工作理论可以达到 16 waves/SIMD，但整个工作只产生 510 个 wave。即使全都同时驻留，全卡平均也只有 510 ÷ 192 ≈ 2.66 waves/SIMD，约为容量的 17%。这个例子里，继续省 VGPR 并不会产生更多 wave。低 occupancy 也可以对应一次很快的小 dispatch，最终还要看你关心的是单次延迟，还是持续吞吐。
+
+我会先固定同一个 shader 做两组测试：一组只增加 dispatch 的工作量，看 wave 能不能填上去；另一组固定工作量，缩短中间值的生命周期，看 VGPR 分配档、spill 和 GPU 时间有没有一起变化。 这样能把「送进去的活不够」和「每个 wave 占的资源太多」直接区分开。两组都解释不了时，再用指令时间定位究竟是算得多，还是等得久。

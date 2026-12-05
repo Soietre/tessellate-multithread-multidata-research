@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1240" height="940" viewBox="0 0 1240 940" role="img" aria-labelledby="title desc">
+<title id="title">gem5 Vega GPU 页表遍历状态机</title>
+<desc id="desc">上半部分是 Ready 到 PDE2、PDE1、PDE0、PTE 的层级转换与提前叶子。下半部分显示 PWC 命中、内存回包、端口拒绝重试、TLB 回填，以及当前实现的 fault 注意事项。</desc>
+<style>
+text{font-family:"Microsoft YaHei","PingFang SC","Noto Sans CJK SC",sans-serif;fill:#15263b}.title{font-size:36px;font-weight:700}.section{font-size:23px;font-weight:700}.label{font-size:17px;font-weight:700}.sub{font-size:14px;fill:#344a60}.blue,.green,.amber,.gray,.red{stroke-width:1.2}.blue{fill:#eaf2ff;stroke:#9cb8e3}.green{fill:#e8f6ef;stroke:#8cbba1}.amber{fill:#fff3d7;stroke:#d5af5e}.gray{fill:#f0f4f8;stroke:#adbccd}.red{fill:#fff0ed;stroke:#d8a099}.link,.branch{fill:none;stroke-width:1.7;stroke-linejoin:round}.link{stroke:#406b98;marker-end:url(#arrow)}.branch{stroke:#966f30;marker-end:url(#branch)}
+</style>
+<defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5 0 10z" fill="#406b98"/></marker><marker id="branch" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5 0 10z" fill="#966f30"/></marker></defs>
+<rect width="1240" height="940" fill="#f5f8fc"/>
+<rect x="30" y="113" width="1180" height="299" rx="21" fill="#fff"/>
+<rect x="30" y="429" width="1180" height="427" rx="21" fill="#fff"/>
+<text x="48" y="58" class="title">gem5 Vega GPU 页表遍历状态机</text>
+<text x="50" y="87" class="sub">提交版本 9d36889  ·  一个 WalkerState 对应一次 timing walk</text>
+<text x="50" y="151" class="section">页表层级</text>
+<text x="50" y="176" class="sub">每次解析一个 64 位条目。读到非叶子时，才会发出下一级读取。</text>
+<g><rect x="50" y="198" width="156" height="86" rx="13" class="gray"/><text x="66" y="228" class="label">Ready</text><text x="66" y="253" class="sub">initState()</text></g>
+<g><rect x="247" y="198" width="178" height="86" rx="13" class="blue"/><text x="263" y="228" class="label">PDE2</text><text x="263" y="253" class="sub">VA[47:39]</text></g>
+<g><rect x="471" y="198" width="178" height="86" rx="13" class="blue"/><text x="487" y="228" class="label">PDE1</text><text x="487" y="253" class="sub">VA[38:30]</text></g>
+<g><rect x="695" y="198" width="178" height="86" rx="13" class="blue"/><text x="711" y="228" class="label">PDE0</text><text x="711" y="253" class="sub">VA[29:21]</text></g>
+<g><rect x="919" y="198" width="262" height="86" rx="13" class="blue"/><text x="935" y="228" class="label">PTE</text><text x="935" y="253" class="sub">通常用 VA[20:12] 索引</text><text x="935" y="274" class="sub">普通 PTE 的页大小为 4 KiB</text></g>
+<path d="M206 241H245" class="link"/><path d="M425 241H469" class="link"/><path d="M649 241H693" class="link"/><path d="M873 241H917" class="link"/>
+<path d="M336 284V320" class="branch"/><path d="M560 284V320" class="branch"/><path d="M784 284V320" class="branch"/><path d="M1050 284V320" class="link"/>
+<g><rect x="247" y="321" width="626" height="72" rx="13" class="amber"/><text x="263" y="351" class="label">PDE 提前成为叶子</text><text x="263" y="376" class="sub">PDE2/PDE1 看 P 位；PDE0 还检查 blockFragmentSize 与 F 位</text></g>
+<g><rect x="919" y="321" width="262" height="72" rx="13" class="green"/><text x="935" y="351" class="label">普通 PTE 成为叶子</text><text x="935" y="376" class="sub">叶子路径进入 endWalk()</text></g>
+<text x="50" y="467" class="section">Timing 请求如何推进</text>
+<g><rect x="50" y="505" width="230" height="97" rx="13" class="blue"/><text x="66" y="535" class="label">sendPackets()</text><text x="66" y="560" class="sub">当前层级保持不变</text><text x="66" y="581" class="sub">给读包挂 WalkerSenderState</text></g>
+<g><rect x="338" y="505" width="255" height="97" rx="13" class="blue"/><text x="354" y="535" class="label">sendTiming()</text><text x="354" y="560" class="sub">PWC 命中可同步回调</text><text x="354" y="581" class="sub">PWC 未命中则走 RequestPort</text></g>
+<g><rect x="664" y="505" width="251" height="97" rx="13" class="green"/><text x="680" y="535" class="label">recvTimingResp()</text><text x="680" y="560" class="sub">按 SenderState 找回原 walk</text><text x="680" y="581" class="sub">startWalk() → stepWalk()</text></g>
+<g><rect x="963" y="505" width="218" height="97" rx="13" class="blue"/><text x="979" y="535" class="label">解析当前层</text><text x="979" y="560" class="sub">更新 nextState</text><text x="979" y="581" class="sub">判断继续或结束</text></g>
+<path d="M280 553H336" class="link"/><path d="M593 553H662" class="link"/><path d="M915 553H961" class="link"/>
+<g><rect x="50" y="659" width="230" height="94" rx="13" class="amber"/><text x="66" y="689" class="label">端口拒绝 / retry</text><text x="66" y="714" class="sub">保留同一个读包和层级</text><text x="66" y="735" class="sub">recvReqRetry() 后重发</text></g>
+<path d="M454 602V704H282" class="branch"/><path d="M165 659V604" class="branch"/>
+<g><rect x="664" y="659" width="517" height="94" rx="13" class="green"/><text x="680" y="689" class="label">叶子收尾与 TLB 回传</text><text x="680" y="714" class="sub">endWalk() 清理读包；timing 路径插入 TLB</text><text x="680" y="735" class="sub">walkerResponse() 把译址结果交回原始请求</text></g>
+<path d="M1072 602V657" class="link"/>
+<path d="M1072 505V485H165V503" class="link"/>
+<text x="460" y="481" class="sub">非叶子：构造下一层读包</text>
+<g><rect x="50" y="772" width="1131" height="64" rx="13" class="red"/><text x="66" y="802" class="label">源码中的 fault 边界</text><text x="66" y="827" class="sub">V 无效或触发 badNX 时结束遍历并生成 Fault。此版本 timing 收尾没有用该 Fault 分流。</text></g>
+<text x="50" y="900" class="sub">Waiting 出现在 enum 中。实际等待由未返回的读包和 retrying 标志表示。</text>
+</svg>

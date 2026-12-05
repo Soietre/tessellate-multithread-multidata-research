@@ -1,0 +1,128 @@
+2026 年 12 月 5 日。按工作站有 **Windows + Radeon 显卡，并且有 Ubuntu 可用** 编写。选用 Ubuntu 24.04 x86-64 作为 GPUFS 宿主示例。给定的 Radeon 具体型号和你的 Ubuntu 接入方式在部署时确认。
+
+## 1. 两条实验链
+
+| 用途 | 在哪里跑 | 实际执行设备 |
+| --- | --- | --- |
+| 做 GPU C-model 和读模型源码 | Ubuntu 启动 gem5 GPUFS。guest 内运行 Linux AMDGPU/KFD 和 ROCm | gem5 模拟的 MI300X，ISA 为 gfx942。无需实体 Radeon |
+| 用自有 Radeon 做真机对照 | Radeon 可被直接访问的原生 Ubuntu，或具备 PCIe 直通的 Linux VM | 实体 Radeon。ROCm 支持按型号、系统和版本查表 |
+| 看 Linux 开源内核驱动工程 | Windows 用 Git 和编辑器 | 用于源码 review |
+
+Windows/WSL 上可运行适配的工具链。若目标是直接观察实体卡的 Linux `amdgpu`/KFD 接口及 `/dev/kfd`，用原生 Ubuntu 或完成直通的 VM。AMD 文档说明 WSL 的 GPU 接入走另一套接口。Vulkan 图形支持和 ROCm 计算支持分别核验。 [Linux AMDGPU 文档](https://docs.kernel.org/gpu/amdgpu/index.html) · [GPUFS 官方说明](https://www.gem5.org/documentation/general_docs/gpu_models/gpufs) · [AMD WSL 与原生接口差异](https://rocmdocs.amd.com/projects/amdsmi/en/latest/how-to/amdsmi-wsl-mode.html)
+
+## 2. Windows 拉 AMD 开源内核驱动
+
+Linux 主线 **`drivers/gpu/drm/amd/`** 就是可审阅的 AMDGPU 工程。这里用 **Linux v6.18** 固定 review 基线。gem5 镜像启动时使用镜像内编好的匹配驱动和 kernel。review 版本与镜像版本分别记录。
+
+~~~powershell
+git clone --depth 1 --filter=blob:none --sparse --branch v6.18 https://github.com/torvalds/linux.git amdgpu-linux-src
+git -C amdgpu-linux-src sparse-checkout set drivers/gpu/drm/amd drivers/gpu/drm/scheduler include/uapi/drm Documentation/gpu
+git -C amdgpu-linux-src rev-parse HEAD
+~~~
+
+| 关注点 | Linux 驱动文件 | gem5 接口对照 |
+| --- | --- | --- |
+| PCI 探测、设备初始化 | [amdgpu_drv.c](https://github.com/torvalds/linux/blob/v6.18/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c)、[amdgpu_device.c](https://github.com/torvalds/linux/blob/v6.18/drivers/gpu/drm/amd/amdgpu/amdgpu_device.c) | [AMDGPUDevice 的 MMIO 与 doorbell](https://github.com/gem5/gem5/blob/9d36889/src/dev/amdgpu/amdgpu_device.cc#L598) |
+| ROCm compute queue、地址空间及 doorbell 映射 | [KFD ioctl](https://github.com/torvalds/linux/blob/v6.18/drivers/gpu/drm/amd/amdkfd/kfd_chardev.c)、[KFD queue manager](https://github.com/torvalds/linux/blob/v6.18/drivers/gpu/drm/amd/amdkfd/kfd_device_queue_manager.c) | [processMQD](https://github.com/gem5/gem5/blob/9d36889/src/dev/amdgpu/pm4_packet_processor.cc#L573) |
+| PM4 / IB 与 kernel ring | [amdgpu_cs.c](https://github.com/torvalds/linux/blob/v6.18/drivers/gpu/drm/amd/amdgpu/amdgpu_cs.c)、[amdgpu_ring.c](https://github.com/torvalds/linux/blob/v6.18/drivers/gpu/drm/amd/amdgpu/amdgpu_ring.c) | [PM4 packet processor](https://github.com/gem5/gem5/blob/9d36889/src/dev/amdgpu/pm4_packet_processor.cc) |
+| AQL 取包、dispatch、完成 | ROCm 用户态发布 packet，KFD 管队列的建立和映射 | [DMA 取包](https://github.com/gem5/gem5/blob/9d36889/src/dev/hsa/hsa_packet_processor.cc#L520)、[dispatcher 完成](https://github.com/gem5/gem5/blob/9d36889/src/gpu-compute/dispatcher.cc#L310) |
+| GPUVM 与设备侧译址 | [amdgpu_vm.c](https://github.com/torvalds/linux/blob/v6.18/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c) | [Vega page walker](https://github.com/gem5/gem5/blob/9d36889/src/arch/amdgpu/vega/pagetable_walker.cc) |
+
+## 3. Ubuntu 从零部署 GPUFS
+
+### 3.1 准备源码和构建环境
+
+下面固定到已确认的 gem5 `9d36889` 和资源仓库版本 `672d049`。两者的实际 Dockerfile 和镜像安装脚本均指向 **ROCm 7.0**。资源仓库部分 README 仍写旧版本，按实际脚本和产物名核对。同一工作站第一次保留约 **80 GB 或更多**可用空间，给约 56 GB 的 raw 镜像、编译产物和容器缓存留余量。空间为规划估计，可按实际镜像占用调整。
+
+~~~bash
+uname -m
+df -h "$HOME"
+test -r /dev/kvm && test -w /dev/kvm && echo 'KVM available' || echo 'KVM unavailable'
+
+sudo apt update
+sudo apt install -y git ca-certificates build-essential scons python3-dev \
+  zlib1g-dev m4 pkg-config libprotobuf-dev protobuf-compiler libprotoc-dev \
+  libgoogle-perftools-dev libboost-all-dev libhdf5-dev libcapstone-dev \
+  libpng-dev libelf-dev python3-pydot curl wget unzip qemu-system-x86 qemu-utils
+
+mkdir -p "$HOME/amd-gpufs"
+cd "$HOME/amd-gpufs"
+git clone --filter=blob:none --no-checkout https://github.com/gem5/gem5.git
+git -C gem5 checkout --detach 9d368896ce119c17e1289dcbb18f33624724b843
+git clone --filter=blob:none --no-checkout https://github.com/gem5/gem5-resources.git
+git -C gem5-resources checkout --detach 672d04917020934d452b2e767e97875c34693dee
+cd gem5
+scons build/VEGA_X86/gem5.opt -j 6
+build/VEGA_X86/gem5.opt --version
+~~~
+
+推荐把源码和 build 放在 Ubuntu 原生文件系统中。机器内存较小时可下调 `-j`。Ubuntu 宿主上的 GPUFS 和后面的 Radeon 真机测试可以共用源码与样例。 [gem5 构建文档](https://www.gem5.org/documentation/general_docs/building) · [ROCm 7.0 容器文件](https://github.com/gem5/gem5/blob/9d36889/util/dockerfiles/gpu-fs/Dockerfile) · [镜像安装脚本](https://github.com/gem5/gem5-resources/blob/672d04917020934d452b2e767e97875c34693dee/src/x86-ubuntu-gpu-ml/scripts/rocm-install.sh)
+
+### 3.2 准备 guest 磁盘和 kernel
+
+有匹配的 guest 磁盘和导出的 kernel 时可直接进入下一节。没有时，在 **Linux x86-64 + 可用 KVM** 的环境里用官方 Packer 配方构建。Ubuntu VM 必须能在自身看到可用的 `/dev/kvm` 才能直接跑这份配方。也可以在另一台有 KVM 的工作站完成构建，再把同一批产出的 kernel 和磁盘复制过来。**镜像构建的 KVM 条件与 gem5 运行可选 AtomicSimpleCPU 是两回事。**
+
+~~~bash
+cd "$HOME/amd-gpufs/gem5-resources/src/x86-ubuntu-gpu-ml"
+./build.sh
+ls -lh disk-image/x86-ubuntu-rocm70 vmlinux-rocm70
+~~~
+
+如果构建卡在 ISO 下载，先看 Packer 文件中锁定的 Ubuntu ISO 与 checksum。使用归档镜像时，应匹配同一 ISO 内容。镜像首次启动失败时，优先核对导出的 kernel 是否对应镜像内已经编译的 AMDGPU DKMS。 [Packer 配方及产物名](https://github.com/gem5/gem5-resources/blob/672d04917020934d452b2e767e97875c34693dee/src/x86-ubuntu-gpu-ml/x86-ubuntu-gpu-ml.pkr.hcl) · [官方镜像构建说明](https://www.gem5.org/documentation/general_docs/gpu_models/gpufs)
+
+### 3.3 编译 square 并启动 MI300X
+
+先按 [Docker Engine 的 Ubuntu 安装文档](https://docs.docker.com/engine/install/ubuntu/) 准备可用的 Docker，或使用工作站上已匹配的 ROCm 7.0 `hipcc`。下面用固定的 Dockerfile 生成编译容器。sample 的 Makefile 包含 gfx942。
+
+~~~bash
+root="$HOME/amd-gpufs"
+docker build -t gem5-gpufs-rocm70 "$root/gem5/util/dockerfiles/gpu-fs"
+cd "$root/gem5-resources/src/gpu/square"
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" -w /work \
+  gem5-gpufs-rocm70 make -f Makefile.default
+test -x bin.default/square.default
+
+cd "$root/gem5"
+model=configs/example/gpufs/mi300.py
+if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+  model=configs/example/gpufs/mi300-atomic-local.py
+  sed 's/args.cpu_type = "X86KvmCPU"/args.cpu_type = "AtomicSimpleCPU"/' \
+    configs/example/gpufs/mi300.py > "$model"
+fi
+guest="$root/gem5-resources/src/x86-ubuntu-gpu-ml"
+build/VEGA_X86/gem5.opt -d m5out-square \
+  --debug-flags=AMDGPUDevice,PM4PacketProcessor,HSAPacketProcessor,GPUCommandProc \
+  --debug-file=gpufs.log "$model" \
+  --disk-image "$guest/disk-image/x86-ubuntu-rocm70" \
+  --kernel "$guest/vmlinux-rocm70" \
+  --app "$root/gem5-resources/src/gpu/square/bin.default/square.default"
+grep -F 'PASSED!' m5out-square/system.pc.com_1.device
+~~~
+
+**验收**。先看到 guest 加载 AMDGPU 并运行 sample，再确认串口出现 `PASSED!`。设备侧 trace 看 `m5out-square/gpufs.log`。若要追 GPU TLB/page walk，在 debug flags 加 `GPUTLB,GPUPTWalker`。Atomic 引导明显更慢。同一模型配置可按官方方法加入 `--checkpoint-dir` 创建引导后 checkpoint，再用 `--restore-dir` 复用。 [square Makefile](https://github.com/gem5/gem5-resources/blob/672d04917020934d452b2e767e97875c34693dee/src/gpu/square/Makefile.default) · [GPUFS 验收、日志及 checkpoint](https://www.gem5.org/documentation/general_docs/gpu_models/gpufs)
+
+## 4. 实体 Radeon 对照
+
+在能访问 Radeon 的 Ubuntu 上先确认 PCI ID、KMD 绑定和 KFD / DRM 节点，再依 AMD 的 Radeon 矩阵选择支持该卡的 ROCm 版本。实体 Radeon 若是 RDNA，HIP 编译目标按 `rocminfo` 的实际 gfx 名称选择。gem5 的 MI300X 样例则使用 gfx942。两边宜使用同一份 `square.cpp`，为各自设备生成对应的代码对象，比较结果和提交链路。
+
+~~~bash
+lspci -nnk -d 1002:
+ls -l /dev/kfd /dev/dri/renderD*
+# 在已按型号完成 ROCm 安装的环境运行：
+rocminfo | grep -E 'Name:.*gfx'
+# 图形栈单独验证：
+vulkaninfo --summary
+# 支持和挂载 tracefs 时，先查看当前内核有哪些事件：
+sudo grep -E '^(amdgpu|amd_sched):' /sys/kernel/tracing/available_events
+~~~
+
+如果 Ubuntu VM 只看到虚拟 VGA/3D 设备，用它跑 gem5 即可。真机观测移到原生 Linux 或显卡已直通的 VM。**首轮对照以正确性和事件顺序为准。** Radeon 与模拟 MI300X 的架构、时钟、缓存和占用率不同，性能数值分别记录。 [AMD Radeon ROCm 原生 Linux 支持矩阵](https://rocm.docs.amd.com/projects/radeon-ryzen/en/latest/docs/compatibility/compatibilityrad/native_linux/native_linux_compatibility.html) · [AMDGPU 调试文档](https://docs.kernel.org/gpu/amdgpu/debugging.html)
+
+## 5. 从部署结果到 G002 C-model
+
+用 GPUFS 的小用例固定五个观测点。**队列已建立 → doorbell 已发布 → 设备已取包 → 已派发执行 → 完成已回报。** 对照 Panthor 时，保留 KMD 的 ring/CSG 和 FW 握手的区别。对照实体 Radeon 时，至少记录显卡 PCI ID、gfx target、kernel、KMD、ROCm 和 sample 的版本。给 G002 做接入时，实际 ABI 决定 CCB 入口、地址空间、同步和结果可见性。
+
+相关笔记 · [G925/Panthor 与 C-model 部署手册](gpu-cmodel-deployment-2026-12-05-zh.md) · [gem5 总笔记](gem5-notes.md)
+
+本文中的版本、文件名和命令已按源码与官方文档核对。工作站的 Radeon、guest 镜像和运行结果在部署时验证。
+

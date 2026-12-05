@@ -1,0 +1,139 @@
+gem5 有 MMU、TLB、页表遍历，也有 L1、L2、L3 Cache 的仿真实现。 这些是可配置的组件。某次仿真实际经过哪些层，由所选平台、缓存协议和连接方式决定。 gem5 内存系统与 Ruby
+    https://www.gem5.org/documentation/general_docs/ruby/
+你问的组件	gem5 里对应什么
+CPU MMU / TLB / Page Walker	有按 ISA 实现的翻译模型。例如 Arm MMU 有 TLB、页表遍历器和 timing 翻译路径。 Arm MMU 源码文档https://doxygen.gem5.org/release/current/classgem5_1_1ArmISA_1_1MMU.html
+GPU MMU / TLB / Page Walker	AMD Vega 有自己的 GPU TLB 和页表遍历模型，就是你刚看的 tlb.cc 和 pagetable_walker.cc。 AMD Vega 页表遍历源码 https://github.com/gem5/gem5/blob/9d36889/src/arch/amdgpu/vega/pagetable_walker.cc
+L1 / L2 / L3 数据缓存	有。例如 Ruby 的三层 MESI 配置提供私有 L1、私有 L2、共享 L3，可设置容量、相联度和 L3 bank 数。 gem5 三层 MESI 配置 https://www.gem5.org/documentation/general_docs/stdlib_api/gem5.components.cachehierarchies.ruby.mesi_three_level_cache_hierarchy.html
+System Level Cache（SLC）	可以用共享末级缓存组件来建模。例如 Ruby CHI 的 Home Node（HN-F） 可以包含共享末级缓存。CPU、GPU 或其他设备是否真的经过它，取决于请求端怎么接入、地址怎么路由，以及使用什么一致性策略。 gem5 Ruby CHI 模型 https://www.gem5.org/documentation/general_docs/ruby/CHI/
+
+
+L3 和 SLC 的区别在于你在描述什么。 L3 是缓存层级编号，SLC 描述的是 SoC 层面的共享位置和服务范围。举例说，CPU 有一个自己的共享 L3，CPU 和 GPU 在更下游又共用一个 SLC，这两块缓存就应该分别建模。单看一个配置里有 L3，还要沿着 GPU 的访存路径确认它能不能访问那一级。
+
+放到你的 G002 功能 C-model 上，可以从一次 framebuffer 写入倒推：G002 发出的是虚拟地址、IOVA，还是物理地址？谁负责翻译？写入经过哪个缓存？CPU 在哪个同步点能读到结果？第一版可以用简化内存接口跑通绘制，但如果验收包含翻译故障、缓存维护或 CPU/GPU 可见性，这些软件能观察到的行为就需要建模。至于命中耗时、回写流量和 SLC 竞争，则可以用 gem5 的相应模块作为时序建模参考。
+
+Ruby 是 gem5 里模拟「缓存、缓存一致性协议和片上互连」的框架。 它负责回答：一条 cache line 现在在哪儿，哪个设备可以读或写它，请求经过哪些队列，等多久才返回。 gem5 Ruby 官方文档
+
+举个和你做 G002 C-model 相关的例子。假设 CPU 写了一块共享 buffer，最新数据还留在 CPU 的 cache 里，GPU 随后来读。如果 GPU 接入了对应的一致性域，Ruby 会按选定的协议模拟这个过程：
+1. GPU 的读请求到达管理该地址的一致性控制器。
+2. 控制器根据目录状态，找到持有最新 cache line 的 CPU cache，并向它发出 snoop。
+3. 最新数据按协议返回给 GPU。Ruby 同时记录消息传输、排队和响应的时序。 gem5 CHI 协议模型
+和你刚看的 MMU / TLB 接起来，分工就是：
+- MMU / TLB 回答「这个地址翻译到哪，当前访问有没有权限？」
+- Ruby 回答「这条 cache line 从哪里拿，怎样保证拿到正确版本，要等多久？」
+- DRAM / HBM 控制器 在请求确实需要访问后端内存时，模拟内存命令调度和响应。
+Ruby 是框架，`GPU_VIPER` 和 CHI 是可选的一致性协议模型。 对你的 G002 项目，如果目标是先重放命令并比对 framebuffer，可以先用简单内存接口。等你要分析CPU–GPU 共享数据何时可见、SLC 是否接住了流量、互连排队拖慢了多少，Ruby 的模型就直接派上用场。 Ruby 支持的缓存一致性协议
+
+
+# GPUFS
+    在 GPUFS 模式里，gem5 把 GPU 模型挂在模拟系统的 PCIe 总线上。客户机 Linux 枚举到这块 AMD PCI 设备后，加载真实的 amdgpu 驱动。 驱动照常做寄存器读写、配置队列和处理完成事件。gem5 在设备这一侧接住这些操作，用模型执行。 gem5 AMD GPU 全系统文档 https://www.gem5.org/documentation/general_docs/gpu_models/gpufs
+
+客户机里的 HIP 应用 → ROCm runtime
+    → 在内存队列中写入 AQL packet → 写 doorbell
+    → gem5 AMDGPUDevice 收到 doorbell 写入
+    → HSA packet processor 取包 → GPU 模型执行 kernel
+    → 更新 completion signal → runtime 看到任务完成
+
+    这里有两个容易混淆的地方。KMD 参与设备初始化、内存映射和队列建立。队列建好后，用户态 runtime 可以往已映射的队列写 packet、敲 doorbell，所以每次 kernel launch 无需让 KMD 把命令重新转发一遍。Doorbell 是通知队列有新工作。实际命令和参数还在内存里，由模型去取。
+
+    你本地源码里，可以从 D:\algorithms\gem\gem5-src\src\dev\amdgpu\amdgpu_device.cc 的 writeDoorbell() 开始追。它根据 doorbell 对应的队列类型，把通知交给相应的命令处理器或 DMA 引擎
+
+    第一版可以直接重放 UMD 生成的 CCB 和资源，先验证绘制结果。下一步如果要跑真实 UMD/KMD，就在同一个执行模型外补上 G002 驱动实际看到的寄存器、队列通知、内存访问和完成机制。这样，离线重放和驱动联调可以共用一套命令执行与渲染逻辑。
+
+# G002 实现细节
+    要做的是 让 G002 的 UMD/KMD 通过现有的驱动—硬件接口，驱动一个 C-model 跑完真实 job。可以先把第一条链路定为 一次真实 UMD 提交 → C-model 执行 → KMD 收到完成 → 用户态读回 framebuffer
+
+        应用
+        ↓ OpenVG 调用
+        真实 UMD
+        ↓ ioctl / 提交接口
+        真实 KMD
+        ↓ 寄存器读写、队列通知、GPU 可见内存
+        G002 C-model 设备接口
+        ↓ 取命令、解析命令、执行、写回
+        framebuffer / 完成状态
+        ↓ 按现有 ABI 通知
+        真实 KMD → 用户态等待返回
+
+第一件事是从真实驱动里把这条边界抠出来
+    以一个 清屏 + 单色矩形 + 等待完成 + 读回 的用例为例，沿 KMD 的 submit 路径追四件事。
+    看哪里	要确认的契约
+    提交入口	最终哪次寄存器写、队列写或通知动作让设备开始取命令？提交携带的是 CCB 地址和长度、ring 的 tail，还是 job descriptor 地址？
+    设备取数	命令、资源和 framebuffer 用的是 GPU VA、IOVA 还是物理地址？设备通过什么上下文找到这些地址对应的内存？
+    可见性和顺序	驱动在哪里做 cache sync、写屏障或队列发布？C-model 在哪个时刻应该看到命令、描述符和输入数据？
+    完成回报	KMD 等的是 IRQ、状态寄存器、内存里的 fence，还是它们的组合？GPU 写回 framebuffer、更新完成状态和发 IRQ 的顺序是什么？
+    
+  提交时设备能看到什么，完成时驱动能看到什么，这两头先定下来。 给第一条用例留一份提交 trace，包含触发动作、命令 buffer 字节、它引用的内存映射、初始寄存器状态、预期写回和完成事件。这份 trace 可以先离线喂给执行核心，用真机 framebuffer 做对照。随后把同一个执行核心接到在线设备接口，验证真实 KMD 的 submit 和 wait 能跑通。
+  你已经做过 UMD/KMD，最直接的切入点就是 KMD submit 路径里最后一个真正触碰硬件的动作，以及唤醒等待者的完成处理路径。这两个位置能确定 C-model 第一版具体要实现哪些寄存器、内存访问和完成事件。
+
+gem5 GPUFS 实现了你说的三段，而且可以沿着源码把它们串起来。以 HIP/ROCm 提交一个 compute kernel 为例，AMD 这边有两条流：
+    - KMD 的队列管理流：建队列、设置地址空间、给队列分配 doorbell，再让设备识别这条队列。下面追的是 gem5 中能看到的 PM4 + MQD 路径。
+    - UMD 的任务提交流：把 AQL dispatch packet 写入已经建好的队列，然后直接写映射到用户态的 doorbell。正常复用队列时，每次 kernel launch 可以走这条用户态快路径。
+gem5 接的是驱动对设备发出的 MMIO 和内存事务。 Guest Linux 跑真实的 amdgpu/KFD，用户态跑 ROCm。gem5 在设备这一侧实现 doorbell、命令取包、队列调度、CU 执行和完成信号。这里分析的是 GPUFS 的 compute 路径。若你想找最像 G002 CCB 的对象，AMD 的 PM4 indirect buffer 更接近一段命令流，AQL dispatch packet 更接近一条启动任务的描述符。
+
+建队列   ROCr ── ioctl ──→ KFD ── PM4 / MQD ──→ gem5 注册队列
+                                      绑定 ring、doorbell、地址上下文
+
+提任务   ROCm ── 写 AQL packet ──→ GPU 可见 ring
+             └─ 写 doorbell MMIO → gem5 按队列取包 → CP → Dispatcher → CU
+
+做同步   CU 完成 → Dispatcher 汇总 → 队列槽回收 + completion signal 更新
+                                       └─ 满足条件后，后续任务才可 dispatch
+
+# 1. 承接 UMD/KMD 的指令和任务管理
+KMD 先建队列。 ROCr 创建 AQL queue 时，通过 AMDKFD_IOC_CREATE_QUEUE 把 ring base、大小、读写指针地址、队列类型等交给 KFD。KFD 建立进程与设备的队列关系，返回用于映射用户态 doorbell 的 offset。在这里追的 CP 调度路径中，KMD 通过 PM4 管理包让设备处理 runlist、进程上下文和队列映射。MQD（Memory Queue Descriptor） 是内存里的队列配置数据，包含队列地址、大小、doorbell 和指针等信息。
+Linux KFD 建队列入口 · KFD 队列管理与 runlist
+    https://github.com/torvalds/linux/blob/v6.8/drivers/gpu/drm/amd/amdkfd/kfd_chardev.c#L298 
+    https://github.com/torvalds/linux/blob/v6.8/drivers/gpu/drm/amd/amdkfd/kfd_device_queue_manager.c#L1790
+
+gem5 接住 PM4，把驱动描述的队列变成模型内部的队列。 PM4PacketProcessor::runList() 跟随 runlist 指向的 indirect buffer，`mapQueues()` 发起对 MQD 的读取。`processMQD()` 看到这是 AQL 队列，就把 ring base、大小、读指针地址和 doorbell offset 交给 HSAPacketProcessor::setDeviceQueueDesc()。随后 HWScheduler::registerNewQueue() 建立 doorbell 到队列的映射，并在有槽位时将队列映射到模型的处理槽。走完这段，模型才知道某个 doorbell 对应哪条 ring，以及从哪里取命令。 [gem5 runList (line 896)](/D:/algorithms/gem/gem5-src/src/dev/amdgpu/pm4_packet_processor.cc:896) · [gem5 processMQD (line 573)](/D:/algorithms/gem/gem5-src/src/dev/amdgpu/pm4_packet_processor.cc:573) · [gem5 registerNewQueue (line 84)](/D:/algorithms/gem/gem5-src/src/dev/hsa/hw_scheduler.cc:84)
+
+2. 写 GPU 寄存器以后，谁把指令搬进 GPU？
+以 UMD 提交逻辑序号 42 的 kernel packet 为例：
+1. UMD 把任务写进 ring。 AQL kernel dispatch packet 是 64 字节，包含 kernel_object、`kernarg_address`、grid/workgroup 尺寸和 completion_signal 等。ROCm 先填内容，再用 release store 发布 packet header，然后向 doorbell 写入 42。 AQL 包描述启动哪个 kernel，kernel 的机器指令由 kernel_object 所关联的代码定位。 LLVM AMDGPU AQL ABI · ROCm 发布 AQL 包与写 doorbell
+
+    gem5 的 PCI 设备模型收到 doorbell 写。 AMDGPUDevice::writeDoorbell() 按 BAR2 的 offset 找到队列类型。对于 ComputeAQL，它把 42 + 1 传给 HWScheduler::write()，用 43 表示可处理范围的末尾，包 42 包含在范围内。doorbell 的地址选队列，写入的值告诉设备提交到了哪里。 [gem5 writeDoorbell (line 598)](/D:/algorithms/gem/gem5-src/src/dev/amdgpu/amdgpu_device.cc:598)
+
+   设备侧主动取包，再派发执行。 如果队列已经映射，`HWScheduler::write()` 调用 getCommandsFromHost()，由模型发起 DMA，从 ring 把 AQL 包读进模型的内部缓冲。`HSAPacketProcessor::processPkt()` 识别 kernel dispatch，再调用 GPUCommandProcessor::submitDispatchPkt()。CP 读取 kernel 描述信息并准备任务，`GPUDispatcher` 把 workgroup 派给有资源的 CU，CU 模型执行 gfx9 指令。 [gem5 调度与启动取包 (line 329)](/D:/algorithms/gem/gem5-src/src/dev/hsa/hw_scheduler.cc:329) · [gem5 DMA 取包 (line 520)](/D:/algorithms/gem/gem5-src/src/dev/hsa/hsa_packet_processor.cc:520) · [gem5 CP 派发入口 (line 169)](/D:/algorithms/gem/gem5-src/src/gpu-compute/gpu_command_processor.cc:169) · [gem5 workgroup 调度 (line 142)](/D:/algorithms/gem/gem5-src/src/gpu-compute/dispatcher.cc:142)
+
+# 写寄存器告诉 GPU 搬指令”，这里可以拆成两个动作。软件先把命令写进 GPU 可见内存，再写 doorbell。CP 收到通知后主动取包。 KMD 的队列配置 MMIO 和 UMD 的每次提交 doorbell 也可以各自追踪。
+
+# 执行结果、同步，以及下一条什么时候可以执行
+事件	gem5 里的行为
+结果写回	Kernel 的 GPU store 把结果写到输出 buffer。AQL 的 acquire/release fence scope 规定同步所需的内存可见性。
+Kernel 执行完成	GPUDispatcher::notifyWgCompl() 汇总 workgroup 完成。最后一个 workgroup 完成时调用 finishPkt()，有 completion signal 时再发起 signal 更新。
+队列槽回收	finishPkt() 回收内部 AQL 槽，并在能推进读指针时发起写回。读指针用于管理 ring 空间，completion signal 用于同步任务完成。这是两个可观察的事件。
+通知等待方	GPUFS 的 sendCompletionSignal() 通过异步 DMA 读出 signal 值再减一，例如 1 → 0。本地 MI200/MI300 示例脚本设置了 HSA_ENABLE_INTERRUPT=0，可以沿轮询 signal 的路径读。设备模型另外实现了 IH 中断环，例如 PM4 RELEASE_MEM 可走中断路径。
+
+
+[gem5 workgroup 完成汇总 (line 310)](/D:/algorithms/gem/gem5-src/src/gpu-compute/dispatcher.cc:310) · [gem5 finishPkt (line 695)](/D:/algorithms/gem/gem5-src/src/dev/hsa/hsa_packet_processor.cc:695) · [gem5 completion signal (line 451)](/D:/algorithms/gem/gem5-src/src/gpu-compute/gpu_command_processor.cc:451) · [MI300 示例配置 (line 57)](/D:/algorithms/gem/gem5-src/configs/example/gpufs/mi300.py:57) · [gem5 IH 中断环 (line 123)](/D:/algorithms/gem/gem5-src/src/dev/amdgpu/interrupt_handler.cc:123)
+
+# 取到下一条包、允许下一条派发、上一条执行完成，是三个阶段。 
+    gem5 可以先取包。若没有阻塞条件，后续 kernel 可以进入 dispatcher，由可用 CU 资源决定能否重叠执行。若下一条 AQL 包设置了 header barrier bit，包处理器会等同一队列中此前派发的包完成，`finishPkt()` 可以解除该阻塞。若队列里插入 Barrier-AND packet，包处理器会读取指定的依赖 signal，条件满足后才继续。这个版本实现了 Barrier-AND，遇到 Barrier-OR 会报不支持。
+
+    [gem5 AQL 包解析与 barrier (line 286)](/D:/algorithms/gem/gem5-src/src/dev/hsa/hsa_packet_processor.cc:286) · [gem5 队列处理事件 (line 455)](/D:/algorithms/gem/gem5-src/src/dev/hsa/hsa_packet_processor.cc:455)
+
+# 对 G002 最值得照着看的位置
+如果你只想先打开三个函数，按这个顺序：
+先打开	对应你的 G002 接入问题
+[`processMQD()` (line 573)](/D:/algorithms/gem/gem5-src/src/dev/amdgpu/pm4_packet_processor.cc:573)	驱动给了什么队列或上下文信息，模型要保存哪些字段？
+[`writeDoorbell()` (line 598)](/D:/algorithms/gem/gem5-src/src/dev/amdgpu/amdgpu_device.cc:598)	哪次寄存器写算真正提交？它选中哪个队列，允许取到哪里？
+[`notifyWgCompl()` (line 310)](/D:/algorithms/gem/gem5-src/src/gpu-compute/dispatcher.cc:310)	内部执行单元报完成后，谁推进队列、解除依赖，并向软件回报完成？
+
+
+对你的 G002，最有价值的对照是用一条真实提交区分 CCB 已取到、`任务已派发`、`framebuffer 写回满足可见性要求`、`完成状态已发布`。比如两个 job 很适合验证这个边界：A 写 framebuffer，B 通过现有 sync 依赖 A，再读取同一块 buffer。模型能提前取 B 的命令，B 何时能执行则由 G002 的 sync 语义决定。这正是 AMD + gem5 这套接口最值得借鉴的地方。
+
+以上是对本地 gem5 9d36889、公开 KFD 和 ROCm 源码的静态追踪。GPUFS 的部分初始化 MMIO 读还会使用 trace 返回值，运行时队列路径有独立的模型逻辑。这次没有跑 guest trace 来验证具体的驱动镜像组合。 [gem5 MMIO 读实现 (line 517)](/D:/algorithms/gem/gem5-src/src/dev/amdgpu/amdgpu_device.cc:517)
+
+## 基本模型
+用 AMD + gem5 的 AQL compute 路径来讲，顺序是 软件准备命令 → 写 doorbell 发布任务 → GPU 主动取命令 → 调度执行 → 回写结果和完成状态。
+阶段	谁做	实际动作
+建队列	KMD、GPU 命令处理器	KMD 提供队列配置。gem5 的 processMQD() 根据 MQD 建立队列，关联 ring 基址、读指针和 doorbell。
+准备任务	UMD	把 AQL packet 写入 GPU 可见的 ring。packet 可以引用另外存放的 kernel 和参数。若应用还要把大块输入数据传进显存，数据搬运有自己的提交和同步。
+通知 GPU	UMD	先发布 packet，再写 doorbell。doorbell 的地址选队列，写入的值告诉 GPU 命令已准备到哪个位置。
+取命令和派发	GPU 侧调度器、命令处理器	writeDoorbell() 把通知交给 HWScheduler。队列已映射时，调度器触发 HSAPacketProcessor 发起 DMA 读，从 ring 把 packet 取进内部缓冲。CP 解析任务，`GPUDispatcher` 再把 workgroup 派给 CU。
+执行和通知完成	CU、dispatcher、包处理器	CU 把计算结果写进输出 buffer。最后一个 workgroup 完成后，`notifyWgCompl()` 触发包收尾，并在任务带 completion signal 时更新它。后续任务能否派发，取决于 barrier、依赖信号和执行资源。
+
+
+你说的「GPU 主动取或者调度器主动写」，在这条路径上可以精确成一句话：GPU 侧调度器触发主动取包，真正发起读请求的是包处理器。 CPU 负责写原始 ring 和 doorbell。gem5 的内部命令缓冲则由设备侧读取填入。搬大块业务数据是另一笔操作，不能从 doorbell 写本身推断它已经搬完。
+
+对应到 G002，你可以沿一笔提交分别观察 CCB 已发布 → 设备已取到命令 → 任务已派发 → framebuffer 写回可见 → 完成状态已发布。尤其要区分队列读指针和完成 fence。前者按各自 ABI 告诉软件何时可以回收命令空间，后者才用来判断依赖该结果的 job 何时可以继续。

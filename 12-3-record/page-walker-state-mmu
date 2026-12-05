@@ -1,0 +1,114 @@
+# gem5 Vega GPU MMU 页表遍历状态机
+
+分析版本 **9d368896ce119c17e1289dcbb18f33624724b843**。本文沿 CU 侧末级 GPU TLB 的 timing miss 展开，再对照 functional 路径。依据该版本源码静态分析。
+
+![Vega GPU 页表遍历状态机和 timing 请求流](./gem5-vega-page-walker-fsm-zh.svg)
+
+[单独打开 SVG 矢量图](./gem5-vega-page-walker-fsm-zh.svg) · [用户指定的 walker 源码](https://github.com/gem5/gem5/blob/9d36889/src/arch/amdgpu/vega/pagetable_walker.cc) · [WalkerState 声明](https://github.com/gem5/gem5/blob/9d36889/src/arch/amdgpu/vega/pagetable_walker.hh#L78)
+
+## 1. 这份文件在 GPU MMU 中管什么
+
+**它实现 GPU 页表遍历器（page-table walker），其中 WalkerState 保存一次 walk 的上下文。** GPU TLB 负责查询和缓存已经得到的翻译。末级 TLB miss 后，walker 读取内存里的 PDE/PTE，把映射及属性交回 TLB。一次 walk 的当前层级发生变化时，通常是在等待或处理页表访存，TLB 槽位要到回填阶段才会改变。
+
+CU timing 路径中，末级 TLB miss 会安排一个 PAGE_WALK 事件，延迟用的是 TLB 的 missLatency2。事件触发时，GpuTLB::translationReturn() 取 GPUVM 的 getPageTableBase(1)，设置设备侧 requestor ID，并调用 Walker::startTiming(pkt, base, vaddr, Read)。这里的 **VMID 1 和 Read 是这条调用路径的具体实现选择**。同仓库的 GPUCommandProcessor functional 调用另有按 vmid 选择根的例子。 [末级 TLB 到 walker](https://github.com/gem5/gem5/blob/9d36889/src/arch/amdgpu/vega/tlb.cc#L608) · [GPU CP 使用 VMID 选择页表根](https://github.com/gem5/gem5/blob/9d36889/src/gpu-compute/gpu_command_processor.cc#L238)
+
+PM4 的 mapProcess() 会给 GPUVM 设置对应 VMID 的 page-table base。这就把上一份分析中的 **KMD 队列与进程上下文配置**和本篇的**硬件侧查表**接上了。 [PM4 mapProcess](https://github.com/gem5/gem5/blob/9d36889/src/dev/amdgpu/pm4_packet_processor.cc#L842)
+
+## 2. 状态机的实现形态
+
+实现是 **每个 walk 一个 C++ 对象，使用状态枚举、switch 和内存回包推进**。一个 Walker 持有访存端口、PWC 和活跃 walk 列表 currStates。每次 timing walk 创建 WalkerState 并加入列表，多个 walk 可以在途。**同一 walk 的层级之间有串行地址依赖**，因为要用当前 PDE 的内容计算下一个表项的物理地址。列表本身的代码没有声明一个独立的硬件 walker 槽位上限。上游 GpuTLB 另有 outstanding 请求限制。 [WalkerState 字段](https://github.com/gem5/gem5/blob/9d36889/src/arch/amdgpu/vega/pagetable_walker.hh#L78) · [创建 timing walk](https://github.com/gem5/gem5/blob/9d36889/src/arch/amdgpu/vega/pagetable_walker.cc#L109) · [TLB outstanding 限制](https://github.com/gem5/gem5/blob/9d36889/src/arch/amdgpu/vega/tlb.cc#L677)
+
+| 字段 | 作用 |
+| --- | --- |
+| state / nextState | state 表示正在读取或解析哪一级。switch 决策后，外层将 nextState 提交为新 state。 |
+| started | 第一次进 startWalk() 发送首包。后续从响应回调进入时调用 stepWalk() 消费回包。 |
+| read | 当前层级的 8 字节页表读包。遇到非叶子时替换成下一层读包。结束时清空。 |
+| retrying | 端口拒绝接受当前请求时置位。等待端口通知，再重发同一个读包。 |
+| blockFragmentSize | 记住沿途非零的 block-fragment 配置，影响 PDE0 的叶子判断与 PTE 索引。 |
+| entry | 累积翻译结果。遍历中 entry.vaddr 暂存 VPN，走到叶子后变为对齐的虚拟页基址。 |
+| tlbPkt | 原始 TLB 翻译请求，最终通过它向上游返回结果。 |
+| timingFault | timing 步进产生的 Fault。此提交的结束段没有用它分流，见第 7 节。 |
+
+枚举列出 Ready、Waiting、PDE2、PDE1、PDE0、PTE。**Waiting 在此版本没有赋值入口**。端口接受读包之后，walker 仍停留在当前 PDE/PTE 层级，等对应包的回调。端口暂时拒绝时，也停在当前层级，通过 retrying 记住等待重发。endWalk() 设 nextState = Ready，并清掉读包。Timing 对象随后释放，functional 的共享对象则保留供下次使用。 [initState 与 startWalk](https://github.com/gem5/gem5/blob/9d36889/src/arch/amdgpu/vega/pagetable_walker.cc#L126) · [endWalk 与重试](https://github.com/gem5/gem5/blob/9d36889/src/arch/amdgpu/vega/pagetable_walker.cc#L353)
+
+## 3. 逐级地址与叶子判断
+
+普通 48 位 VA 按四段 9 位索引加 12 位页内偏移理解。代码把 VA 先右移 PageShift（12）。PDE2 索引直接对 VPN 右移 27 位，源码在这里没有显式再掩码成 9 位。后续层级用 offsetFunc(vpn, top, lsb)，从 VPN 截取从 lsb 到 top−1 的位。表项是 64 位小端，首包设置 Request::PHYSICAL，读的是页表项的物理地址。 [首包构造](https://github.com/gem5/gem5/blob/9d36889/src/arch/amdgpu/vega/pagetable_walker.cc#L126) · [offsetFunc](https://github.com/gem5/gem5/blob/9d36889/src/arch/amdgpu/vega/pagetable_walker.cc#L514)
+
+| 当前层级 | 普通索引（字节 VA） | 何时当作叶子 | 叶子对应 logBytes |
+| --- | --- | --- | --- |
+| PDE2 | VA[47:39] | PDE 的 P 位置位 | 12 + min(27, fragment) |
+| PDE1 | VA[38:30] | PDE 的 P 位置位 | 12 + min(18, fragment) |
+| PDE0 | VA[29:21] | P 置位，或已记录 blockFragmentSize 且 F 为 0 | 12 + min(9, fragment) |
+| PTE | 通常 VA[20:12] | 到这一层就设为叶子候选，随后统一检查 V 与 badNX | 12，即 4 KiB |
+
+- **非叶子地址。** 首读等价于 alignDown(root, 64) + 8 × PDE2_index。后续层可按 alignDown(raw_entry, 64) + 8 × next_index 理解，结果再取低 48 位。向下走时，上一条目的 C 位决定下一读包的 UNCACHEABLE 标志。
+- **Fragment 与 BlockFragmentSize。** fragment 是 PTE 视角位 [11:7]，用于 PDE 提前成叶子时决定映射大小。blockFragmentSize 是 PDE 视角位 [63:59]，记录沿路最近一次非零值。当前源码对检查到的非零值断言为 9。PDE0 的 F 位为 1 时，代码用 offsetFunc(vpn, blockFragmentSize, pde.blockFragmentSize) 计算 PTE 索引。这里使用的是前面更新后的累计字段与当前条目的字段，阅读时要以赋值顺序为准。
+- **页大小范围。** switch 能算出多种 logBytes。当前 GpuTLB 的查询枚举只列 4 KiB 和 2 MiB，不能据此认定其他大小能在这一配置中正常回填、再次命中并端到端使用。
+
+[条目位域](https://github.com/gem5/gem5/blob/9d36889/src/arch/amdgpu/vega/pagetable.hh#L48) · [stepWalk](https://github.com/gem5/gem5/blob/9d36889/src/arch/amdgpu/vega/pagetable_walker.cc#L201) · [层级 switch](https://github.com/gem5/gem5/blob/9d36889/src/arch/amdgpu/vega/pagetable_walker.cc#L235) · [TLB 支持的查询页大小](https://github.com/gem5/gem5/blob/9d36889/src/arch/amdgpu/vega/tlb.hh#L118)
+
+### 手算一次 4 KiB walk
+
+设 VA 为 0x80_8060_4678。拆成四级索引分别是 1、2、3、4，页内偏移为 0x678。假设所有经过的条目有效，前三层是非叶子，按下表给出后继页表的物理基址。
+
+| 层级 | 该层表基址 | 索引 | 读条目物理地址 | 读出的基址 |
+| --- | --- | ---: | --- | --- |
+| PDE2 | 0x100000 | 1 | 0x100008 | 0x200000 |
+| PDE1 | 0x200000 | 2 | 0x200010 | 0x300000 |
+| PDE0 | 0x300000 | 3 | 0x300018 | 0x400000 |
+| PTE | 0x400000 | 4 | 0x400020 | 物理页 0xA00000 |
+
+原始请求最终得到 PA **0xA00678**。如果 PDE0 已经是有效的 2 MiB 叶子（fragment = 9，且符合叶子判断），则在第三次解析后结束，不发送 PTE 读。2 MiB 对应的页内偏移用原始 VA 的低 21 位。这里的读次数指逻辑条目读取次数。PWC 可以减少实际发出去的端口请求。
+
+## 4. Timing 是怎么等内存的
+
+1. **发包。** WalkerState::sendPackets() 调用 Walker::sendTiming()。后者压入 WalkerSenderState，里面保存原 WalkerState 指针。
+2. **PWC 命中。** 将缓存值写回当前读包，立即调用 recvTimingResp()。连续命中可以在同一调用栈推进多层，甚至完成 walk 并释放对象。源码因此提醒发送成功后不要再访问可能已经释放的 state。
+3. **PWC miss 且端口接受。** WalkerPort 后续收到 timing response。recvTimingResp() 弹出 SenderState，按它找到原来的 walk，再进入 startWalk() → stepWalk()。每次根据条目决定后续读或结束。
+4. **端口拒绝。** sendTiming() 撤回 SenderState，保留当前读包，sendPackets() 置 retrying。端口稍后调用 recvReqRetry()，walker 扫描 currStates，重发标记了 retrying 的请求。遍历时先移动 iterator，因为重发过程中可能同步完成并从列表移除当前 walk。
+
+每级读走的是普通 gem5 RequestPort 的 timing packet 接口。某些 GPUFS 配置把 walker 端口列在 GPU DMA/IO 端口中，walker.cc 自己使用的是 sendTimingReq()/recvTimingResp()。页表读取延迟随端口下游的存储层级、争用和重试变化。PWC hit 在这段实现中没有额外安排独立命中延迟。 [端口发送与回包](https://github.com/gem5/gem5/blob/9d36889/src/arch/amdgpu/vega/pagetable_walker.cc#L365) · [端口重试](https://github.com/gem5/gem5/blob/9d36889/src/arch/amdgpu/vega/pagetable_walker.cc#L451) · [GPU 端口连接](https://github.com/gem5/gem5/blob/9d36889/src/python/gem5/components/devices/gpus/viper_shader.py#L371)
+
+## 5. PWC 与 TLB 分别缓存什么
+
+| 对象 | 查找键 | 保存值 | 带来的效果 |
+| --- | --- | --- | --- |
+| GPU TLB | VA 所属虚拟页与查询页大小 | 译址结果、页大小和 PTE 属性 | 命中时可直接得到物理页并合成 PA，省下整次 walk |
+| 本实现的 PWC | 页表项本身的物理字节地址 | 对应该地址的 64 位 PDE/PTE 原始值 | 省下当前层的端口访存，仍继续解释该条目 |
+
+PWC 默认开启，配置默认 64 项、全相联和 LRURP。Timing 发送走 findEntry()，接收侧在 enable_pwc 打开且未找到该项时填入。findEntry() 和 accessEntry() 是不同接口，这里的 hit 调用没有显式走 accessEntry() 来更新替换状态。源码提供 invalidatePWC() 清空有效项。在该提交的 src/configs 搜索中，只查到声明和定义。若研究改页表后的可见性，应单独验证 PWC invalidation 的接线、顺序和结果。 [PWC 实现](https://github.com/gem5/gem5/blob/9d36889/src/arch/amdgpu/vega/page_walk_cache.hh#L132) · [参数默认值](https://github.com/gem5/gem5/blob/9d36889/src/arch/amdgpu/vega/VegaGPUTLB.py#L57) · [填入与失效实现](https://github.com/gem5/gem5/blob/9d36889/src/arch/amdgpu/vega/pagetable_walker.cc#L424)
+
+## 6. 结束 walk、回填和合成请求 PA
+
+1. 叶子路径记录 PTE、logBytes 和对齐后的虚拟页基址。endWalk() 清理当前页表读包，并从 currStates 移除对象。
+2. WalkerState::startWalk() 的 timing 收尾用 PPN 左移 12 得到物理页基址。代码还加上 entry.vaddr 的页内位。正常叶子已将 entry.vaddr 对齐，这部分为零。之后直接调用 GpuTLB::insert()。
+3. Walker::walkerResponse() 把结果和**原始** TLB packet 交给 GpuTLB::walkerResponse()，再释放 WalkerState。TLB 设置 system 属性，保存一份 entry 到翻译上下文，调用 handleTranslationReturn(TLB_MISS)。
+4. TLB 的返回处理根据 allocationPolicy 决定是否再调 insert()，执行权限检查，最后使用**原请求的 VA**合成 PA，也就是物理页基址加该页大小下的页内偏移。它将翻译响应发回 coalescer。这个响应让上游继续原来的访存，walker 读取的对象始终是页表项。
+5. 静态阅读时要留意两处 insert()。该版本 walker 收尾会直接 insert，TLB 返回处理在 allocationPolicy 为真时也有 insert，而这里的 insert 实现直接取空槽或替换候选。做 TLB 容量/替换实验时，建议用日志确认实际回填次数。
+
+[Walker timing 收尾](https://github.com/gem5/gem5/blob/9d36889/src/arch/amdgpu/vega/pagetable_walker.cc#L164) · [TLB 响应、权限和 PA](https://github.com/gem5/gem5/blob/9d36889/src/arch/amdgpu/vega/tlb.cc#L429) · [TLB insert](https://github.com/gem5/gem5/blob/9d36889/src/arch/amdgpu/vega/tlb.cc#L164)
+
+## 7. Fault 与 functional 路径的实际边界
+
+- **遍历阶段。** walkStateMachine() 在层级 switch 后检查 !pte.v 或 badNX。后者在代码里按 pte.x && mode == Execute && enableNX 计算。触发时强制结束并构造 PageFault，按 mode 选择 LOAD_PAGE、STORE_PAGE 或 INST_PAGE。这个提交的 CU timing TLB 入口以 Read 调用 walker，写保护由 TLB 返回路径按原始请求的 mode 检查，写只读映射时 fatal。
+- **Timing fault 传播。** startWalk() 把结果保存在 timingFault，并断言发生 fault 时读包已结束。随后收尾直接按 read 是否为空分流，read 为空就走 entry 处理、insert 和 response。没有看到在这里把 timingFault 作为独立结果返回给上游。因此，此实现的 fault 检测与完整 GPU fault IRQ、驱动处理及访问重放分别需要验证。
+- **Functional 路径。** 复用一个 funcState，循环直接调用 device memory 的 access(read)，每次同步 stepWalk()；不经过 timing 发送、PWC 查询或端口重试。最后返回 Fault 与条目信息。GpuTLB 的 functional 调用者发现 Fault 后走 fatal()。funcState 在构造时将 blockFragmentSize 初始化为 0，initState() 未显式重置它。若连续跑含 fragment 与普通映射的 walk，适合把这一点作为功能用例检查。
+
+[无效项与 badNX](https://github.com/gem5/gem5/blob/9d36889/src/arch/amdgpu/vega/pagetable_walker.cc#L235) · [Fault 类型构造](https://github.com/gem5/gem5/blob/9d36889/src/arch/amdgpu/vega/pagetable_walker.cc#L496) · [functional 循环](https://github.com/gem5/gem5/blob/9d36889/src/arch/amdgpu/vega/pagetable_walker.cc#L48) · [functional TLB 调用者](https://github.com/gem5/gem5/blob/9d36889/src/arch/amdgpu/vega/tlb.cc#L843)
+
+## 8. 如何读日志并借鉴到 G002 C-model
+
+调试 gem5 时可在配置脚本之前加 --debug-flags=GPUTLB,GPUPTWalker，按同一个 VA 找到 TLB miss、初始根、各级表项地址、PWC 命中、回包和最终翻译。日志中的 walker 指针也可以帮助区分交错的 walk。下面这些用例来自上面的实现边界，未在本次分析中执行。 [GPUPTWalker 调试开关](https://github.com/gem5/gem5/blob/9d36889/src/arch/amdgpu/vega/SConscript#L50)
+
+| 用例 | 核对点 |
+| --- | --- |
+| 冷 TLB + 冷 PWC，普通 4 KiB | PDE2 → PDE1 → PDE0 → PTE，四个依赖读取，返回 PA 包含原始 VA 的低 12 位。 |
+| 冷 TLB + 热 PWC | 仍解析页表层级，实际端口请求减少。 |
+| 有效 PDE0 叶子，2 MiB | 三次条目解析，返回 PA 包含原始 VA 的低 21 位。 |
+| 人为触发端口拒绝 | 保留同一包及层级，收到 retry 后重发。 |
+| 无效 PDE、叶子权限错误 | 分别追踪 walker 产出的 Fault 和 TLB 权限处理，以及是否出现回填。 |
+| 页表更新后再访问 | 分别观察 TLB 与 PWC 的失效以及更新后的译址。 |
+
+对 G002，可以参考它的对象边界。**每次 walk 保存地址上下文、当前层级、原请求和待完成访存。把状态转换、内存后端、翻译结果返回拆开。** 功能模型可先用同步的物理读完成同一套转换，之后再接异步端口。页表布局、提前叶子、权限、fault、完成顺序以 G002 自己的硬件规格和驱动契约为准。
+

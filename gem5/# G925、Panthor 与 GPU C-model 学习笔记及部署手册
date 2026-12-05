@@ -1,0 +1,142 @@
+
+2026 年 12 月 5 日。面向驱动源码 review、虚拟平台部署和 G002 C-model 接入。命令按对应版本的公开文档整理，尚未在本机启动 FVP、gem5 guest 或 G925 真机进行端到端验证。
+
+## 1. 按目标选择环境
+
+| 目标 | 入口 | 验收 |
+| --- | --- | --- |
+| Windows 看源码 | Linux Panthor、Mesa PanVK、本地 gem5 | 能沿一次提交找到 ring 写入、doorbell、同步和完成回报 |
+| 跑官方 Mali 仿真平台 | Arm TC3 FVP + 匹配的 Total Compute 镜像 | guest 启动，核对 GPU 名称、驱动和渲染后端，跑 GPU integration 测试 |
+| 跑开源 Mali 驱动 | 有板级支持的 CSF Mali 真机 + Linux Panthor + Mesa | Panthor 成功 probe，Vulkan 枚举到目标设备，最小渲染用例通过 |
+| 看可修改的设备模型 | Linux 上 gem5 AMD GPUFS | square 打印 PASSED!，能追踪 doorbell、取包和完成 |
+| 做 G002 C-model | G002 真实 CCB、资源快照、驱动 trace | 分别跑通离线回放和真实驱动提交，对照真机像素与完成顺序 |
+
+## 2. Windows 源码 review 与主线支持
+
+Gx20/Gx25 支持在 Linux v6.18 合入。G925 的识别分支是 `GPU_PROD_ID_MAKE(13, 0)`，配合至少 10 个 shader core 和 ray intersection 特性。G725 与它共享 product ID 分支。主线识别覆盖 GPU IP，板子还要有对应 DT、时钟、电源域、IRQ 和固件。 [Linux v6.18 合入记录](https://www.mail-archive.com/dim-tools%40lists.freedesktop.org/msg02666.html) · [v6.18 型号识别](https://github.com/torvalds/linux/blob/v6.18/drivers/gpu/drm/panthor/panthor_hw.c#L44)
+
+Windows 上可直接在线 review。需要本地浏览时，可从计划存放源码的目录执行以下 PowerShell 命令。v6.18 是可复现的基线，后文标有 master 的 tracepoint 等功能要以对应分支为准。
+
+~~~powershell
+git clone --depth 1 --filter=blob:none --sparse --branch v6.18 https://github.com/torvalds/linux.git linux-panthor-v6.18
+git -C linux-panthor-v6.18 sparse-checkout set drivers/gpu/drm/panthor drivers/devfreq include/uapi/drm Documentation/gpu
+git -C linux-panthor-v6.18 rev-parse HEAD
+~~~
+
+| 文件 | review 的入口 |
+| --- | --- |
+| `panthor_device.c` / `panthor_hw.c` | 设备初始化、硬件识别、复位和电源管理 |
+| `panthor_drv.c` | DRM IOCTL、job 的同步依赖、fence 及交给 DRM scheduler |
+| `panthor_sched.c` | CSG 绑定与切换、job 包装、写 ring、发布 INSERT、完成处理 |
+| `panthor_fw.c` / `panthor_fw_regs.h` | MCU 固件加载，global/CSG/CS 接口，doorbell 与 REQ/ACK |
+| `panthor_mmu.c` | GPU VM、AS 和页表映射管理，页表操作调用 `io_pgtable_ops` |
+| `panthor_devfreq.c` | busy/idle 采样、注册 simple_ondemand、通过 OPP 应用频点 |
+
+[Panthor 主线目录](https://github.com/torvalds/linux/tree/master/drivers/gpu/drm/panthor) · [提交依赖与 DRM scheduler](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/panthor/panthor_drv.c#L634) · [页表映射](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/panthor/panthor_mmu.c#L909) · [devfreq 接入](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/panthor/panthor_devfreq.c#L117) · [Linux devfreq 文档](https://docs.kernel.org/driver-api/devfreq.html)
+
+厂商 Android 栈优先追目标设备的 `mali_kbase/csf/`、BSP 和 FW。Arm 有第五代 GPU 内核驱动源码入口，Android 公开分支也能看到 TKRX/G925 的型号识别。该公开分支适合源码对照，量产机用的版本要按机型核验。会话提到的 **Avalon → Krake 与 GPGPU 适配**已作为待核实背景记录。公开时间线能确认 Panthor 最初为 Mali v10 的 CSF 提供主线 DRM 支持，CSF 覆盖 compute、tiling、fragment 的派发。 [Arm 5th Gen 内核驱动](https://developer.arm.com/Downloads/-/Mali%205th%20Gen%20GPU%20Architecture) · [Android kbase 型号识别](https://android.googlesource.com/kernel/google-modules/gpu/+/refs/heads/android-gs-pantah-6.1-android15-qpr2/mali_kbase/mali_kbase_core_linux.c#3345) · [PanCSF 设计背景](https://www.collabora.com/news-and-blog/news-and-events/pancsf-a-new-drm-driver-for-mali-csf-based-gpus.html)
+
+## 3. Arm CSF 和 AMD MES 对照
+
+- **Arm**。PanVK 在公开实现中建一个 group 和 vertex/tiler、fragment、compute 三条子队列。Panthor 把 group 绑定到 CSG slot。组有逻辑优先级，驻留槽有生效优先级，组内 CS 有自己的优先级。当前 Panthor 为同时驻留的组分配不同的固件优先级，以避免同级组各占一部分重叠资源后互等。CSG 绑定和优先级更新走 FW 握手。 [PanVK 建组源码](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/+/d0aaa25a5a9fb00ebc4f7df7f4dfb6b5565530f2/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c) · [Panthor 槽位配置与调度](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/panthor/panthor_sched.c#L2195) · [驻留优先级约束](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/panthor/panthor_sched.c#L3828)
+- **AMD RDNA 4**。在支持动态用户队列的路径上，MES 将设备队列的 Memory Queue Descriptor（MQD）映射到 Hardware Queue Descriptor（HQD）槽位。传统 kernel queue 可以由 KMD 把多条软件队列的 job 排入同一硬件 ring。**多条 ring 轮用一个 slot**与**多条软件队列共享一条 ring**是两种复用方式。Vulkan 队列索引、CPU 线程号、硬件槽位 ID 都有各自的作用。 [AMD MES](https://docs.kernel.org/gpu/amdgpu/gc/mes.html) · [AMD 用户态队列](https://docs.kernel.org/gpu/amdgpu/userq.html) · [Vulkan 队列映射](https://docs.vulkan.org/guide/latest/queues.html)
+- **命令与执行资源**。AMD PM4 的 Indirect Buffer 保存命令流。Index Buffer、Vertex Buffer、Texture 是命令所引用的数据。CU 根据 wavefront PC 取 shader ISA，SGPR 保存 wave 共享的标量值，VGPR 保存各 lane 的值。HQD 满影响队列驻留，ring 满影响提交空间，VGPR/LDS 限制 wave 驻留。测 occupancy 时分别看理论驻留上限、实测 wave 数和指令发射，区分资源压力、工作量不足与执行等待。 [AMD Ring Buffer](https://docs.kernel.org/next/gpu/amdgpu/ring-buffer.html) · [gem5 CU 取指源码](https://github.com/gem5/gem5/blob/9d36889/src/gpu-compute/fetch_unit.cc#L138) · [AMD occupancy 分析](https://gpuopen.com/learn/occupancy-explained/)
+- **Vulkan 同步**。同一队列内用 barrier 约束指定阶段和访问，event 可拆开 signal 与 wait。跨 submit 或跨队列常用 semaphore，提交给 CPU 等待时用 fence。Command buffer 边界本身不建立额外依赖。图形和 compute 可以共用支持两者的队列，`vkCmdTraceRaysKHR` 要求 compute 能力。 [Vulkan 同步规范](https://docs.vulkan.org/spec/latest/chapters/synchronization.html) · [Trace Rays 队列要求](https://docs.vulkan.org/refpages/latest/refpages/source/vkCmdTraceRaysKHR.html)
+
+**Panthor 的最小下发链**。KMD 收到 UMD 的 stream 地址和长度，生成包含 cache flush、WAIT、CALL、WAIT(all)、SYNC_ADD64、ERROR_BARRIER 的 CS 包装序列。写 ring 后做内存屏障，再推进 INSERT。已驻留时敲 CS doorbell，未驻留时安排组调度。CSG REQ/ACK 表示管理操作确认，INSERT/EXTRACT 表示 stream 进度，scoreboard 表示相关 deferred operation 还有无在途。G925 的实际 issue 还要看 endpoint 是否可用。main phase 可与 compute 或 binning 重叠，compute 和 binning 在共享 endpoint 上互斥执行。 [KMD CS 指令包装](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/panthor/panthor_sched.c#L2979) · [发布 INSERT 与 doorbell](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/panthor/panthor_sched.c#L3109) · [G925 iterator 与 endpoint 计数器](https://arm-software.github.io/libGPUCounters/immortalis-g925_and_mali-g725_counter_reference.html)
+
+## 4. ARM64 真机部署与验收
+
+1. 核对目标板已有平台支持，并选用包含目标支持的内核、DT 和固件。主线 G925 型号识别的基线为 v6.18。内核配置需启用 `CONFIG_DRM_PANTHOR`。需要看 debugfs 时启用 `CONFIG_DEBUG_FS`。主线声明了 `arm/mali/arch13.8/mali_csffw.bin`，实际请求的文件以该设备的 `dmesg` 为准。
+2. 启动后确认 Panthor probe、设备节点和实际绑定。选用适配 GPU 的 Mesa，安装 Vulkan loader 与 `vulkaninfo`，检查枚举结果。
+3. 跑最小绘制或 compute 用例。保留 kernel/Mesa 版本、GPU ID、FW 名称和实际渲染后端。Vulkan 枚举通过以后再记录真实提交与同步事件。
+
+~~~bash
+uname -a
+sudo dmesg | grep -Ei 'panthor|mali|csf|firmware'
+ls -l /dev/dri/
+for node in /sys/class/drm/renderD*; do
+    [ -e "$node/device/driver" ] && readlink -f "$node/device/driver"
+done
+vulkaninfo --summary
+~~~
+
+若无 render node，先从 probe 和 FW 日志排查。若 Vulkan 返回 llvmpipe/lavapipe 等软件设备，检查 Mesa ICD 与目标设备支持。普通 Apple Silicon Ubuntu VM 和 Windows/Intel Ubuntu VM 可以用于源码阅读或运行合适的仿真器。Panthor 真机路径还要求 guest 或 Linux 真机看到可绑定的 Mali 设备。 [Panthor Kconfig](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/panthor/Kconfig) · [linux-firmware arch13.8](https://gitlab.com/kernel-firmware/linux-firmware/-/tree/main/arm/mali/arch13.8) · [Mesa 支持表](https://docs.mesa3d.org/drivers/panfrost.html)
+
+### 上游可观测性
+
+~~~bash
+# 目标内核已启用对应功能，且 debugfs / tracefs 已挂载。
+sudo find /sys/kernel/debug/dri -name gpuvas -o -name sched_groups
+sudo grep '^panthor:' /sys/kernel/tracing/available_events
+find /sys/class/devfreq -maxdepth 2 -type l -print
+~~~
+
+`gpuvas` 输出软件侧 GPUVA 映射。`sched_groups` 输出 client、PID、group、逻辑优先级与队列数。主线 `panthor_trace.h` 有 job IRQ、电源状态和 cache flush 等事件。IRQ handler 时间点用于诊断主机侧处理，逐条 CCB 的 issue、逐次 scoreboard 变化和 GPU 内部逐级 page walk 仍要结合 FW/硬件 trace。Panthor 的 devfreq 接入在 GPU 驱动目录，`get_dev_status()` 报驱动累计的 busy/idle，`simple_ondemand` 选目标，`target()` 经 OPP 应用。 [调试入口](gem5-notes.md) · [主线 tracepoint 定义](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/panthor/panthor_trace.h) · [Panthor fdinfo 与 profiling](https://docs.kernel.org/gpu/panthor.html)
+
+## 5. Arm TC3 FVP 部署
+
+**目前未查到可公开 review 的 G925 C/C++ 执行模型源码。** Arm 有可运行的模型产品和公开入口。RD-TC23 参考设计指南的 FVP 组件表列 G925。TC23.1 软件发布说明则把已测试的渲染软件栈写为 G725、DDK r49p0_00eac0，测试版本为 FVP 11.26.16。拿到二进制和对应镜像后记录实际型号与版本，避免把参考设计组件表当成任一发行包的实测结果。 [RD-TC23 FVP 组件表](https://documentation-service.arm.com/static/66e853dd178d59204a6e488d#page=12) · [TC23.1 发布说明](https://totalcompute.docs.arm.com/en/tc23.1/totalcompute/tc3/release_notes.html) · [TC3 FVP 获取说明](https://totalcompute.docs.arm.com/en/tc23.1/totalcompute/tc3/user-guide.html#obtaining-the-tc3-fvp)
+
+1. 从 [Arm FVP 下载入口](https://developer.arm.com/Tools%20and%20Software/Fixed%20Virtual%20Platforms) 找 Total Compute 包，按官方说明获取匹配的 TC3 model。先用 `uname -m` 和 `file /实际路径/FVP_TC3` 核对宿主和二进制架构。在 Apple Silicon Ubuntu 上以下载包实际架构为准。
+2. TC23.1 的 Android 构建流程要求约 **250 GB checkout + 150 GB build，至少 64 GB RAM**。32 GB 的 Windows/Intel 笔记本优先用于读源码，已有匹配镜像时可尝试直接启动。Android 全量构建按官方宿主要求选机器。Debian 变体用于系统启动和功能验证，该版本指南明确说明 Debian 镜像不支持渲染。 [TC23.1 宿主要求](https://totalcompute.docs.arm.com/en/tc23.1/totalcompute/tc3/user-guide.html#prerequisites) · [镜像变体说明](https://totalcompute.docs.arm.com/en/tc23.1/totalcompute/tc3/user-guide.html#build-options)
+3. 如需在 Linux 构建 Android 渲染镜像，在已安装 Git、`repo`、可用 Docker 的独立工作目录内执行。Arm 指南区分 `hwr-prebuilt`、需合作伙伴 DDK 源码的 `hwr` 和 SwiftShader 的 `swr`。目标是 Mali 渲染时使用对应的 `hwr-prebuilt` 路径，并核对该版本依赖仍可下载。 [Android 源码与构建步骤](https://totalcompute.docs.arm.com/en/tc23.1/totalcompute/tc3/user-guide.html#download-the-source-code-and-build)
+
+~~~bash
+mkdir -p "$HOME/tc23.1" && cd "$HOME/tc23.1"
+repo init -u https://gitlab.arm.com/arm-reference-solutions/arm-reference-solutions-manifest \
+  -m tc3_a14.xml -b refs/tags/TC23.1 -g android
+repo sync -j6
+export PLATFORM=tc3 FILESYSTEM=android TC_ANDROID_VERSION=android14
+export TC_GPU=hwr-prebuilt TC_TARGET_FLAVOR=fvp
+cd build-scripts
+./setup.sh
+./run_docker.sh ./build-all.sh build
+cd ..
+~~~
+
+4. 在 TC3 工作目录运行，先验证串口启动，随后按官方 GPU Integration 章节做 GLES/EGL/Vulkan 测试，并核对实际 GPU 与渲染后端。
+
+~~~bash
+./run-scripts/tc3/run_model.sh --help
+./run-scripts/tc3/run_model.sh -m /实际路径/FVP_TC3 -d android
+# 已准备好匹配的 Debian 镜像时，可先验证 Linux 启动：
+# ./run-scripts/tc3/run_model.sh -m /实际路径/FVP_TC3 -d debian
+~~~
+
+[TC3 启动命令](https://totalcompute.docs.arm.com/en/tc23.1/totalcompute/tc3/user-guide.html#running-the-software-on-fvp) · [GPU Integration 测试](https://totalcompute.docs.arm.com/en/tc23.1/totalcompute/tc3/user-guide.html#gpu-integration)
+
+若研究访存，可先用包里的 `ListTraceSources.so` 枚举，再用 `GenericTrace.so` 按实际可用 source 开 trace。官方示例能看到 GPU stream ID 相关的 **系统 SMMU** 查表读，这和 GPU 内部 MMU 的细节属于不同的观测点。FVP 的测试结果用作功能验证，周期和吞吐不可直接当成真机性能。 [Arm FVP trace 指南](https://totalcompute.docs.arm.com/en/tc23.1/totalcompute/tc3/user-guide.html#running-and-collecting-fvp-tracing-information)
+
+## 6. gem5 AMD GPUFS 部署与源码对照
+
+Windows 源码目录为 `D:\algorithms\gem\gem5-src`，本机确认版本为 `9d36889`。Ubuntu 中运行 GPUFS 时，准备同发行版配套的 gem5、gem5-resources、ROCm 容器、guest kernel 与磁盘镜像。Intel Ubuntu VM 只有在 guest 能使用 x86 KVM 时走 X86KvmCPU。没有 KVM 时按官方说明将配置中的 `args.cpu_type` 改为 `AtomicSimpleCPU`。Apple Silicon Ubuntu ARM64 可以用这条非 KVM 路径研究 x86 guest，构建 ROCm sample 所用的容器和工具链仍需核对架构。官方建议用 checkpoint 减少重复引导时间。 [GPUFS 构建、镜像、sample 和非 KVM 运行](https://www.gem5.org/documentation/general_docs/gpu_models/gpufs)
+
+在 gem5 源码根目录，先按官方文档构建镜像和 square sample，再把下面三个路径替换成实际绝对路径。先用现成的小用例验证提交闭环，再打开详细 trace。
+
+~~~bash
+scons build/VEGA_X86/gem5.opt -j 4
+build/VEGA_X86/gem5.opt -d m5out-square \
+  --debug-flags=AMDGPUDevice,PM4PacketProcessor,HSAPacketProcessor,GPUCommandProc \
+  configs/example/gpufs/mi300.py \
+  --disk-image /实际路径/x86-ubuntu-gpu-ml \
+  --kernel /实际路径/vmlinux-gpu-ml \
+  --app /实际路径/square.default
+grep -F 'PASSED!' m5out-square/system.pc.com_1.device
+~~~
+
+用 `processMQD()` 看队列注册，`writeDoorbell()` 看发布边界，`getCommandsFromHost()` 看 DMA 取包，`notifyWgCompl()` 看完成。若要追地址翻译，加 `GPUTLB,GPUPTWalker`。gem5 的 NoMali 是旧款接口 stub，GPUFS 这条详细路径使用 AMD gfx9。 [processMQD](https://github.com/gem5/gem5/blob/9d36889/src/dev/amdgpu/pm4_packet_processor.cc#L573) · [writeDoorbell](https://github.com/gem5/gem5/blob/9d36889/src/dev/amdgpu/amdgpu_device.cc#L598) · [DMA 取包](https://github.com/gem5/gem5/blob/9d36889/src/dev/hsa/hsa_packet_processor.cc#L520) · [完成汇总](https://github.com/gem5/gem5/blob/9d36889/src/gpu-compute/dispatcher.cc#L310) · [NoMali](https://old.gem5.org/GPU_Models.html)
+
+## 7. G002 C-model 第一条验收链
+
+1. 采集一个 **清屏 + 单色矩形 + 等待完成 + framebuffer 读回** 的真实用例。留存启动寄存器、CCB 字节、引用资源及 GPU 地址映射、初始状态和预期结果。
+2. 先用同一个 CCB 做离线回放，比较 framebuffer。再把执行核心接到真实驱动的 MMIO、设备侧访存和 IRQ/fence 适配层，按原有 ABI 观察完成。
+3. 用 **A 写 framebuffer，B 读取同一块 buffer** 验证依赖。分别记录 `CCB 已发布`、`已取包`、`依赖解除`、`模块 issue`、`写回可见`、`软件收到完成`。再跑 A/B 无数据依赖的控制组，观察在一条提交队列上，B 的 primitive 能否与 A 的 raster 重叠。
+4. 模型中分别记录 ring 空间、逻辑队列、硬件 slot、模块在途任务与 fence。G002 的命令格式、地址转换、可见性和 fault 路径以本机规格、驱动和真机 trace 为准。
+
+## 8. 本地关联笔记
+
+- [gem5 总笔记及 Panthor 详细源码索引](gem5-notes.md)
+- [Reflect 地址映射公式与 RTL 对照](reflect-address-mapping-zh.md)，包含负输入归一化、奇偶倍边界和周期位宽。
+- [Vega 页表遍历源码详解](/D:/algorithms/gem/docs/TLB/gem5-vega-page-walker-zh.md) · [Vega walker SVG](/D:/algorithms/gem/docs/TLB/gem5-vega-page-walker-fsm-zh.svg)
+
